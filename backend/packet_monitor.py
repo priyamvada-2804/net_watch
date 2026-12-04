@@ -1,4 +1,5 @@
-
+from datetime import datetime
+from backend.database import insert_connection
 import socket
 import threading
 import time
@@ -14,7 +15,7 @@ from detection.packet_rules import (
 )
 
 # Configuration
-PACKET_WINDOW_SECONDS = 10
+PACKET_WINDOW_SECONDS = 10  
 PACKET_VOLUME_THRESHOLD = 1000
 REPEATED_DESTINATION_THRESHOLD = 10
 
@@ -174,6 +175,40 @@ def get_packet_status():
 
 
 def analyze_packet(packet):
+    packet_size = len(packet)
+        # Save packet observation in database
+
+    if direction == "OUTGOING":
+        local_port = source_port
+        remote_port = destination_port
+        remote_ip = destination_ip
+
+    elif direction == "INCOMING":
+        local_port = destination_port
+        remote_port = source_port
+        remote_ip = source_ip
+
+    else:
+        local_port = None
+        remote_port = None
+        remote_ip = None
+
+    if direction in ("OUTGOING", "INCOMING"):
+        insert_connection({
+            "timestamp": datetime.now().astimezone().isoformat(),
+            "local_ip": local_ip,
+            "local_port": local_port,
+            "remote_ip": remote_ip,
+            "remote_port": remote_port,
+            "status": "OBSERVED",
+            "pid": None,
+            "process_name": None,
+            "process_path": None,
+            "risk_score": 0,
+            "risk_reasons": [],
+            "traffic_type": direction,
+            "protocol": protocol
+        })
     """Collect packet statistics and check outbound traffic."""
     global volume_anomaly_active
 
@@ -185,9 +220,11 @@ def analyze_packet(packet):
     destination_ip = ip_layer.dst
 
     if packet.haslayer(TCP):
+        source_port = packet[TCP].sport
         destination_port = packet[TCP].dport
         protocol = "TCP"
     elif packet.haslayer(UDP):
+        source_port = packet[UDP].sport
         destination_port = packet[UDP].dport
         protocol = "UDP"
     else:
@@ -366,3 +403,4 @@ def start_packet_capture():
 
 if __name__ == "__main__":
     start_packet_capture()
+
