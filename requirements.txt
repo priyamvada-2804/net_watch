@@ -2,3 +2,6 @@ Flask
 psutil
 pytest
 requests
+scapy
+Flask-Login
+Flask-WTFnet-main_)n
