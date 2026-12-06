@@ -1,3 +1,4 @@
+
 from datetime import datetime
 
 from backend.database import (
@@ -10,15 +11,21 @@ from backend.database import (
 MAX_HISTORY = 1000
 
 
-# Make sure the database and any required
+# Make sure the database and required
 # schema migrations are ready.
 initialize_database()
 
 
-def record_connections(connections):
+def record_connections(connections, device_id=None):
     """
     Record the current network snapshot
     in the SQLite database.
+
+    When device_id is supplied, every saved
+    connection is associated with that device.
+
+    Existing callers without device_id remain
+    compatible with legacy functionality.
     """
 
     timestamp = datetime.now().strftime(
@@ -38,7 +45,7 @@ def record_connections(connections):
         )
 
         # Do not store localhost traffic
-        # in the behavioral history.
+        # in behavioral history.
         if remote_ip in localhost_addresses:
             continue
 
@@ -53,9 +60,7 @@ def record_connections(connections):
                 "local_port"
             ),
 
-            "remote_ip": connection.get(
-                "remote_ip"
-            ),
+            "remote_ip": remote_ip,
 
             "remote_port": connection.get(
                 "remote_port"
@@ -93,23 +98,31 @@ def record_connections(connections):
 
             "protocol": connection.get(
                 "protocol"
-            )
+            ),
+
+            "device_id": device_id
         }
 
-        insert_connection(
-            record
-        )
+        insert_connection(record)
 
 
-def get_connection_history():
+def get_connection_history(device_id=None):
     """
     Retrieve historical network connections.
+
+    When device_id is supplied, retrieve only
+    that device's records.
+
+    When device_id is omitted, preserve the
+    existing trusted-dashboard behavior.
 
     The history is limited to the most recent
     MAX_HISTORY records.
     """
 
-    history = get_all_connections()
+    history = get_all_connections(
+        device_id=device_id
+    )
 
     if len(history) > MAX_HISTORY:
         history = history[-MAX_HISTORY:]
