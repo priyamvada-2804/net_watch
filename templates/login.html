@@ -1,0 +1,235 @@
+
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>NetWatch | Administrator Login</title>
+
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            background: #0f172a;
+            color: #f8fafc;
+            font-family: Arial, sans-serif;
+        }
+
+        .login-container {
+            width: 90%;
+            max-width: 400px;
+            padding: 35px;
+            background: #1e293b;
+            border: 1px solid #334155;
+            border-radius: 14px;
+            box-shadow: 0 15px 40px rgba(0, 0, 0, 0.3);
+        }
+
+        h1 {
+            text-align: center;
+            margin-bottom: 8px;
+            color: #38bdf8;
+        }
+
+        .subtitle {
+            text-align: center;
+            color: #94a3b8;
+            margin-bottom: 30px;
+        }
+
+        label {
+            display: block;
+            margin-bottom: 8px;
+            font-size: 14px;
+        }
+
+        input {
+            width: 100%;
+            padding: 13px;
+            border: 1px solid #475569;
+            border-radius: 7px;
+            background: #0f172a;
+            color: white;
+            font-size: 15px;
+            outline: none;
+        }
+
+        input:focus {
+            border-color: #38bdf8;
+        }
+
+        button {
+            width: 100%;
+            margin-top: 22px;
+            padding: 13px;
+            border: none;
+            border-radius: 7px;
+            background: #0284c7;
+            color: white;
+            font-size: 16px;
+            font-weight: bold;
+            cursor: pointer;
+        }
+
+        button:hover {
+            background: #0369a1;
+        }
+
+        button:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+        }
+
+        #errorMessage {
+            display: none;
+            margin-top: 18px;
+            padding: 12px;
+            border-radius: 7px;
+            background: #7f1d1d;
+            color: #fecaca;
+            font-size: 14px;
+            text-align: center;
+        }
+
+        .footer {
+            margin-top: 25px;
+            text-align: center;
+            color: #64748b;
+            font-size: 12px;
+        }
+    </style>
+</head>
+
+<body>
+
+    <main class="login-container">
+
+        <h1>NetWatch</h1>
+
+        <p class="subtitle">
+            Administrator Dashboard
+        </p>
+
+        <form id="loginForm">
+
+            <label for="password">
+                Administrator Password
+            </label>
+
+            <input
+                type="password"
+                id="password"
+                name="password"
+                placeholder="Enter administrator password"
+                autocomplete="current-password"
+                required
+                maxlength="1024"
+            >
+
+            <button type="submit" id="loginButton">
+                Sign In
+            </button>
+
+        </form>
+
+        <div id="errorMessage" role="alert"></div>
+
+        <div class="footer">
+            NetWatch Network Monitoring System
+        </div>
+
+    </main>
+
+    <script>
+
+        const loginForm = document.getElementById("loginForm");
+
+        const passwordInput = document.getElementById("password");
+
+        const loginButton = document.getElementById("loginButton");
+
+        const errorMessage = document.getElementById("errorMessage");
+
+
+        loginForm.addEventListener("submit", async function (event) {
+
+            event.preventDefault();
+
+            errorMessage.style.display = "none";
+
+            loginButton.disabled = true;
+
+            loginButton.textContent = "Signing in...";
+
+            try {
+
+                const response = await fetch("/login", {
+
+                    method: "POST",
+
+                    headers: {
+                        "Content-Type": "application/json"
+                    },
+
+                    body: JSON.stringify({
+                        password: passwordInput.value
+                    })
+
+                });
+
+                const data = await response.json();
+
+                if (!response.ok) {
+
+                    throw new Error(
+                        data.error || "Login failed."
+                    );
+
+                }
+
+                if (!data.success || !data.csrf_token) {
+
+                    throw new Error(
+                        "Login response was incomplete. Please try again."
+                    );
+
+                }
+
+                sessionStorage.setItem(
+                    "netwatch_csrf_token",
+                    data.csrf_token
+                );
+
+                window.location.href = data.redirect || "/";
+
+            } catch (error) {
+
+                errorMessage.textContent = error.message;
+
+                errorMessage.style.display = "block";
+
+            } finally {
+
+                loginButton.disabled = false;
+
+                loginButton.textContent = "Sign In";
+
+                passwordInput.value = "";
+
+            }
+
+        });
+
+    </script>
+
+</body>
+</html>
