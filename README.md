@@ -1,165 +1,198 @@
-# NetWatch — Network Security Monitoring
+# NetWatch — Multi-Device Network Security Monitoring System
 
-NetWatch is a Python-based network security monitoring project that collects active network connection information and assigns risk scores using rule-based detection.
+NetWatch is a Python-based network security monitoring system that collects and analyses network connection information from multiple devices through a centralised monitoring server.
 
-The goal of NetWatch is to make network activity easier to understand by identifying unusual connection patterns, evaluating potential risks, and explaining why a connection may require further investigation.
+Built using Flask, lightweight monitoring agents, and SQLite, the system provides device authentication, periodic connection reporting, rule-based risk detection, and security event monitoring through a central web application.
 
 ## Features
 
-- **Live Connection Monitoring:** Collects active network connection information from the local system.
-- **Risk Scoring:** Assigns numerical risk scores and risk levels to network connections.
-- **Rule-Based Detection:** Evaluates configured indicators such as unusual remote ports and connection states.
-- **Process Awareness:** Uses available process information to provide additional context.
-- **Destination Analysis:** Examines destination history and repeated connections when supported by the detection rules.
-- **Web Dashboard:** Displays network monitoring information through a Flask application.
-- **REST API:** Provides connection data through an API endpoint.
-- **Automated Testing:** Includes tests for detection rules, risk scoring, and expected connection classifications.
+- **Network Monitoring:** Collects TCP and UDP connection information, including IP addresses, ports, connection states, and available process details.
+- **Multi-Device Support:** Monitors multiple registered devices through a centralised server.
+- **Device Authentication:** Uses bearer tokens to authenticate monitoring agents.
+- **Automated Reporting:** Generates unique report IDs and maintains historical connection observations, including empty reports.
+- **Risk Detection:** Evaluates network activity using configurable rules and numerical risk scores.
+- **Security Events:** Records connections that meet configured risk thresholds.
+- **Web Dashboard:** Provides an authenticated interface for accessing monitoring information.
+- **REST API:** Supports device registration, authentication, report submission, and monitoring data retrieval.
+
+## Architecture
+
+NetWatch follows a centralised client-server architecture. Individual monitoring agents collect network information and submit reports to a central Flask server through authenticated REST API requests.
+
+```text
++--------------------+       +--------------------+
+|   Monitored PC 1   |       |   Monitored PC 2   |
+|                    |       |                    |
+|   NetWatch Agent   |       |   NetWatch Agent   |
++---------+----------+       +----------+---------+
+          |                             |
+          +-------------+---------------+
+                        |
+                 Authenticated
+                    REST API
+                        |
+                        v
+             +----------------------+
+             |    Flask Server     |
+             |                      |
+             | Device Authentication|
+             | Data Validation      |
+             | Risk Detection       |
+             | Report Management    |
+             +----------+-----------+
+                        |
+                        v
+             +----------------------+
+             |    SQLite Database   |
+             |                      |
+             | Devices              |
+             | Reports              |
+             | Connections          |
+             | Security Events      |
+             +----------+-----------+
+                        |
+                        v
+             +----------------------+
+             |    Web Dashboard     |
+             +----------------------+
+```
+
+Agents submit connection snapshots at a configured interval of 10 seconds. The server validates each submission and associates it with the authenticated device.
 
 ## Technology Stack
 
-- **Programming Language:** Python
-- **Backend Framework:** Flask
-- **Network Monitoring:** psutil
-- **HTTP Library:** Requests
-- **Testing Framework:** pytest
-- **Frontend:** HTML, CSS, and JavaScript
+| Component | Technology |
+|---|---|
+| Language | Python 3.13 |
+| Backend | Flask |
+| Network Monitoring | psutil |
+| Packet Monitoring | Scapy |
+| HTTP Communication | Requests |
+| Database | SQLite |
+| Credential Storage | Python Keyring |
+| Authentication | Bearer Tokens |
+| Frontend | HTML, CSS, JavaScript |
+| Testing | pytest |
+| Version Control | Git, GitHub |
 
 ## Project Structure
 
 ```text
 net_watch/
-├── backend/
-│   ├── app.py
-│   └── network_monitor.py
-├── detection/
-│   ├── rules.py
-│   └── risk_score.py
-├── tests/
-│   ├── test_detection.py
-│   └── test_detection_validation.py
-├── templates/
-│   └── index.html
-├── static/
+├── agent/          # Monitoring agent and API client
+├── backend/        # Flask application, APIs and database
+├── detection/      # Detection rules and risk scoring
+├── templates/      # Dashboard and login pages
+├── static/         # Frontend static resources
+├── tests/          # Automated tests
 ├── requirements.txt
+├── check_live_risks.py
 └── README.md
 ```
 
-## Requirements
+## Installation
 
-- Python 3.13 or a compatible Python version
-- Git
-- Windows PowerShell for the setup commands below
-- Internet access to clone the repository and install dependencies
+**1. Clone the repository**
 
-## Installation and Setup
-
-### 1. Clone the repository
-
-Open PowerShell or the VS Code terminal and run:
-
-```bash
+```powershell
 git clone https://github.com/priyamvada-2804/net_watch.git
 cd net_watch
 ```
 
-### 2. Create a virtual environment
+**2. Create and activate a virtual environment**
 
 ```powershell
 py -m venv .venv
-```
-
-### 3. Activate the virtual environment
-
-```powershell
 .\.venv\Scripts\Activate.ps1
 ```
 
-If PowerShell blocks activation, run the following command in the same terminal and try activating again:
-
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
-```
-
-### 4. Install dependencies
+**3. Install dependencies**
 
 ```powershell
 python -m pip install -r requirements.txt
 ```
 
-### 5. Start the application
+**4. Configure the application**
 
-From the project root directory, run:
+Set the required Flask secret key using the `NETWATCH_SECRET_KEY` environment variable and configure administrator credentials as expected by the application.
+
+**5. Start the central server**
 
 ```powershell
 python -m backend.app
 ```
 
-Keep the terminal open while the application is running.
+Open `http://127.0.0.1:5000` in your browser.
 
-### 6. Open the dashboard
+**6. Start the monitoring agent**
 
-Visit the following URL in your browser:
+In a separate terminal:
 
-http://127.0.0.1:5000
+```powershell
+python -m agent.main
+```
 
-### 7. Access the connections API
+The agent loads its credentials, authenticates with the server, collects network connections, and periodically submits reports.
 
-The connection data endpoint is available at:
+## REST API
 
-http://127.0.0.1:5000/api/connections
+| Endpoint | Method | Description |
+|---|---|---|
+| `/api/agent/register` | POST | Register a monitoring device |
+| `/api/agent/me` | GET | Retrieve authenticated device identity |
+| `/api/agent/connections` | POST | Submit connection reports |
+| `/api/admin/latest-reports` | GET | Retrieve latest device reports |
+| `/api/devices` | GET | Retrieve registered devices |
+| `/api/connections` | GET | Retrieve connection information |
+| `/api/security-events` | GET | Retrieve security events |
+
+Administrator endpoints require an authenticated administrator session. Agent endpoints require device authentication.
 
 ## Risk Scoring
 
-NetWatch uses configurable, rule-based checks to assign risk scores to network connections.
+NetWatch uses configurable rule-based checks to assign risk scores to network connections.
 
-| Risk Score | Risk Level | Interpretation |
-|---|---|---|
-| 0–19 | NORMAL | No significant configured warning was detected |
-| 20–39 | SUSPICIOUS | One or more indicators require further review |
-| 40–69 | THREAT | Stronger or combined warning indicators were detected |
-| 70 and above | HIGH | A high score requires priority investigation |
+| Score | Classification |
+|---|---|
+| 0–19 | NORMAL |
+| 20–39 | SUSPICIOUS |
+| 40–69 | THREAT |
+| 70+ | HIGH |
 
-Risk scores are intended to support investigation. They do not establish whether a connection is malicious.
+Risk scores are indicators for further investigation and do not independently establish malicious activity.
 
-A NORMAL classification does not guarantee that a connection is safe, and a higher score does not necessarily mean that an attack is occurring.
+## Testing
 
-## Running the Tests
-
-Run the automated tests from the project root:
+Run the automated test suite:
 
 ```powershell
 python -m pytest -v
 ```
 
-The test suite covers detection rules, risk-scoring behavior, and expected classifications for different connection scenarios.
+**Current development test status: 186 tests passed.**
 
-The current development environment has successfully run **85 tests**. Your results may vary if the code or dependencies change.
+Tests cover agent communication, authentication, database operations, connection validation, detection rules, risk scoring, device APIs, packet monitoring, and process verification.
 
-## Limitations
+## Limitations and Future Work
 
-- Detection depends on the configured rules and the connection information available to the application.
-- Some processes may not expose complete information.
-- Legitimate applications can use unusual ports or exhibit unusual connection states.
-- Rule-based scoring can produce false positives and may fail to identify threats that do not match its rules.
-- A connection classified as NORMAL should not be considered automatically safe.
-- NetWatch is an educational project and is not a replacement for a production security monitoring system.
+Current limitations include platform-dependent monitoring capabilities, possible false positives from rule-based detection, and additional packet-capture requirements on Windows.
 
-## Future Improvements
+Planned improvements include:
 
-Possible future enhancements include:
-
-- Improving detection accuracy through additional validated rules.
-- Adding clearer explanations for individual risk indicators.
-- Improving dashboard filtering and connection details.
-- Expanding automated tests for edge cases.
-- Improving error handling and monitoring reliability.
+- Complete multi-device dashboard integration.
+- Device heartbeat and reporting status.
+- HTTPS and additional authentication safeguards.
+- Request replay protection and audit logging.
+- Improved packet and protocol monitoring.
+- Historical analytics and visualisation.
+- Expanded testing and deployment documentation.
 
 ## Disclaimer
 
-NetWatch is developed for educational purposes and authorized monitoring of systems you own or have permission to monitor. Its alerts are indicators for further investigation, not definitive proof of malicious activity.
+NetWatch is an educational project intended for authorised monitoring of systems that you own or have permission to monitor. Its risk scores and alerts are indicators for investigation, not definitive proof of malicious activity. It is not a replacement for a production-grade security monitoring system.
 
 ## Author
 
-**GitHub:** [priyamvada-2804](https://github.com/priyamvada-2804)
+**GitHub:** https://github.com/priyamvada-2804
 
-**Repository:** [NetWatch](https://github.com/priyamvada-2804/net_watch)
+**Repository:** https://github.com/priyamvada-2804/net_watch
