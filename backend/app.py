@@ -1,6 +1,14 @@
-import os
 
-from flask import Flask, render_template, jsonify
+import os
+import uuid
+
+from flask import Flask, render_template, jsonify, request
+
+from backend.auth import (
+    auth_bp,
+    csrf_protect,
+    login_required,
+)
 
 from backend.device_api import device_api
 
@@ -26,8 +34,12 @@ from backend.baseline import (
 from backend.security_events import create_security_event
 
 from backend.database import (
+    get_all_devices,
+    get_all_connections,
     get_all_security_events,
     update_security_event_status,
+    get_latest_device_reports,
+    get_latest_device_snapshot,
 )
 
 from backend.packet_service import (
@@ -52,16 +64,66 @@ app = Flask(
     static_folder=os.path.join(BASE_DIR, "static"),
 )
 
-# Maximum request body size: 1 MB.
-# Agent API additionally limits submissions to 500 connections.
 app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024
 
 
 # ============================================================
-# REGISTER DEVICE API
+# ADMINISTRATOR SESSION SECURITY
 # ============================================================
 
+SECRET_KEY = os.environ.get("NETWATCH_SECRET_KEY")
+
+if not SECRET_KEY:
+    raise RuntimeError(
+        "NETWATCH_SECRET_KEY is not configured."
+    )
+
+app.config["SECRET_KEY"] = SECRET_KEY
+
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+# Enable when HTTPS is configured.
+app.config["SESSION_COOKIE_SECURE"] = False
+
+
+# ============================================================
+# BLUEPRINT REGISTRATION
+# ============================================================
+
+app.register_blueprint(auth_bp)
 app.register_blueprint(device_api)
+
+
+# ============================================================
+# CSRF PROTECTION
+# ============================================================
+
+app.before_request(csrf_protect)
+
+
+# ============================================================
+# DEVICE ID VALIDATION
+# ============================================================
+
+def get_requested_device_id():
+
+    device_id = request.args.get("device_id")
+
+    if device_id is None or device_id == "":
+        return None
+
+    try:
+
+        parsed_id = uuid.UUID(device_id)
+
+        return str(parsed_id)
+
+    except (ValueError, TypeError, AttributeError):
+
+        raise ValueError(
+            "Invalid device ID."
+        )
 
 
 # ============================================================
@@ -69,16 +131,241 @@ app.register_blueprint(device_api)
 # ============================================================
 
 @app.route("/")
+@login_required
 def home():
 
     return render_template("index.html")
 
 
 # ============================================================
-# LIVE NETWORK CONNECTIONS
+# REGISTERED DEVICES
+# ============================================================
+
+@app.route("/api/devices")
+@login_required
+def devices():
+
+    try:
+
+        device_list = get_all_devices()
+
+        return jsonify(device_list), 200
+
+    except Exception:
+
+        app.logger.exception(
+            "Unable to retrieve registered devices."
+        )
+
+        return jsonify({
+            "error": "Unable to retrieve registered devices."
+        }), 500
+
+
+# ============================================================
+# ADMINISTRATOR: LATEST DEVICE REPORTS
+# ============================================================
+
+@app.route("/api/admin/latest-reports")
+@login_required
+def admin_latest_reports():
+
+    try:
+
+        device_id = get_requested_device_id()
+
+        # Individual device snapshot.
+        if device_id is not None:
+
+            snapshot = get_latest_device_snapshot(
+                device_id
+            )
+
+            if snapshot is None:
+
+                return jsonify({
+                    "reports": [],
+                    "message": "This device has not submitted a report yet."
+                }), 200
+
+            return jsonify({
+                "reports": [snapshot]
+            }), 200
+
+        # Latest report from every reporting device.
+        reports = get_latest_device_reports()
+
+        result = []
+
+        for report in reports:
+
+            snapshot = {
+                **report,
+                "connections": []
+            }
+
+            # Retrieve only connections belonging
+            # to this particular report.
+            from backend.database import get_connections_for_report
+
+            snapshot["connections"] = (
+                get_connections_for_report(
+                    report["report_id"]
+                )
+            )
+
+            result.append(snapshot)
+
+        return jsonify({
+            "reports": result
+        }), 200
+
+    except ValueError as error:
+
+        return jsonify({
+            "error": str(error)
+        }), 400
+
+    except Exception:
+
+        app.logger.exception(
+            "Unable to retrieve latest device reports."
+        )
+
+        return jsonify({
+            "error": "Unable to retrieve latest device reports."
+        }), 500
+
+
+# ============================================================
+# ADMINISTRATOR: DEVICE CONNECTIONS
+# ============================================================
+
+@app.route("/api/admin/connections")
+@login_required
+def admin_connections():
+
+    try:
+
+        device_id = get_requested_device_id()
+
+        # All Devices: include only registered remote-device records.
+        # Individual device: preserve the existing device-specific query.
+        if device_id is None:
+            connections = get_all_connections(
+                remote_devices_only=True
+            )
+        else:
+            connections = get_all_connections(
+                device_id=device_id
+            )
+
+        return jsonify(connections), 200
+
+    except ValueError as error:
+
+        return jsonify({
+            "error": str(error)
+        }), 400
+
+    except Exception:
+
+        app.logger.exception(
+            "Unable to retrieve administrator connections."
+        )
+
+        return jsonify({
+            "error": "Unable to retrieve administrator connections."
+        }), 500
+
+# ============================================================
+# ADMINISTRATOR: DEVICE HISTORY
+# ============================================================
+
+@app.route("/api/admin/history")
+@login_required
+def admin_history():
+
+    try:
+
+        device_id = get_requested_device_id()
+
+        # All Devices: exclude legacy local-server history.
+        # Individual device: retrieve only that device's history.
+        if device_id is None:
+            history_data = get_connection_history(
+                remote_devices_only=True
+            )
+        else:
+            history_data = get_connection_history(
+                device_id=device_id
+            )
+
+        return jsonify(history_data), 200
+
+    except ValueError as error:
+
+        return jsonify({
+            "error": str(error)
+        }), 400
+
+    except Exception:
+
+        app.logger.exception(
+            "Unable to retrieve administrator history."
+        )
+
+        return jsonify({
+            "error": "Unable to retrieve administrator history."
+        }), 500
+
+# ============================================================
+# ADMINISTRATOR: DEVICE SECURITY EVENTS
+# ============================================================
+
+@app.route("/api/admin/security-events")
+@login_required
+def admin_security_events():
+
+    try:
+
+        device_id = get_requested_device_id()
+
+        # All Devices: include only events from registered remote devices.
+        # Individual device: retrieve only that device's events.
+        if device_id is None:
+            events = get_all_security_events(
+                remote_devices_only=True
+            )
+        else:
+            events = get_all_security_events(
+                device_id=device_id
+            )
+
+        return jsonify(events), 200
+
+    except ValueError as error:
+
+        return jsonify({
+            "error": str(error)
+        }), 400
+
+    except Exception:
+
+        app.logger.exception(
+            "Unable to retrieve administrator security events."
+        )
+
+        return jsonify({
+            "error": "Unable to retrieve administrator security events."
+        }), 500
+
+# ============================================================
+# LIVE NETWORK CONNECTIONS - LOCAL SERVER
 # ============================================================
 
 @app.route("/api/connections")
+@login_required
 def connections():
 
     try:
@@ -100,9 +387,7 @@ def connections():
             if not isinstance(connection, dict):
                 continue
 
-            # ------------------------------------------------
             # RISK CALCULATION
-            # ------------------------------------------------
 
             try:
 
@@ -124,16 +409,13 @@ def connections():
                 )
 
                 connection["risk_score"] = 0
-
                 connection["risk_level"] = "UNKNOWN"
 
                 connection["risk_reasons"] = [
                     "Risk calculation failed"
                 ]
 
-            # ------------------------------------------------
             # EXECUTABLE SIGNATURE VERIFICATION
-            # ------------------------------------------------
 
             executable_path = connection.get(
                 "process_path"
@@ -179,9 +461,7 @@ def connections():
                 signature["signer"]
             )
 
-            # ------------------------------------------------
             # SECURITY EVENT CREATION
-            # ------------------------------------------------
 
             try:
 
@@ -193,9 +473,7 @@ def connections():
                     "Security event creation failed."
                 )
 
-            # ------------------------------------------------
             # BEHAVIOURAL ANALYSIS
-            # ------------------------------------------------
 
             try:
 
@@ -229,9 +507,7 @@ def connections():
 
                 connection["behavior"] = "NOT_APPLICABLE"
 
-        # ----------------------------------------------------
-        # SAVE CONNECTION HISTORY
-        # ----------------------------------------------------
+        # SAVE LOCAL SERVER HISTORY
 
         try:
 
@@ -257,10 +533,11 @@ def connections():
 
 
 # ============================================================
-# CONNECTION HISTORY
+# CONNECTION HISTORY - LEGACY LOCAL VIEW
 # ============================================================
 
 @app.route("/api/history")
+@login_required
 def history():
 
     try:
@@ -281,10 +558,11 @@ def history():
 
 
 # ============================================================
-# SECURITY EVENTS
+# SECURITY EVENTS - LEGACY GLOBAL VIEW
 # ============================================================
 
 @app.route("/api/security-events")
+@login_required
 def security_events():
 
     try:
@@ -312,6 +590,7 @@ def security_events():
     "/api/security-events/<int:event_id>/acknowledge",
     methods=["POST"],
 )
+@login_required
 def acknowledge_security_event(event_id):
 
     try:
@@ -352,6 +631,7 @@ def acknowledge_security_event(event_id):
     "/api/security-events/<int:event_id>/resolve",
     methods=["POST"],
 )
+@login_required
 def resolve_security_event(event_id):
 
     try:
@@ -385,10 +665,11 @@ def resolve_security_event(event_id):
 
 
 # ============================================================
-# PROTOCOL STATISTICS
+# PROTOCOL STATISTICS - LOCAL SERVER
 # ============================================================
 
 @app.route("/api/protocols")
+@login_required
 def protocols():
 
     try:
@@ -409,10 +690,11 @@ def protocols():
 
 
 # ============================================================
-# NETWORK STATE STATISTICS
+# NETWORK STATE STATISTICS - LOCAL SERVER
 # ============================================================
 
 @app.route("/api/states")
+@login_required
 def states():
 
     try:
@@ -435,10 +717,11 @@ def states():
 
 
 # ============================================================
-# BANDWIDTH STATISTICS
+# BANDWIDTH STATISTICS - LOCAL SERVER
 # ============================================================
 
 @app.route("/api/bandwidth")
+@login_required
 def bandwidth():
 
     try:
@@ -459,10 +742,11 @@ def bandwidth():
 
 
 # ============================================================
-# PACKET STATISTICS
+# PACKET STATISTICS - LOCAL SERVER
 # ============================================================
 
 @app.route("/api/packets")
+@login_required
 def packets():
 
     try:
