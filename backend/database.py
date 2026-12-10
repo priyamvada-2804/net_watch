@@ -1,4 +1,3 @@
-
 import sqlite3
 import os
 import json
@@ -25,9 +24,16 @@ DATABASE_PATH = os.path.join(
     "netwatch.db"
 )
 
+MAX_DEVICE_NAME_LENGTH = 100
+MAX_DEVICE_TOKEN_LENGTH = 512
+
+
+# =========================================================
+# UTC TIMESTAMP
+# =========================================================
 
 def current_timestamp():
-    """Return a UTC timestamp in ISO format."""
+    """Return a timezone-aware UTC timestamp."""
 
     return datetime.now(
         timezone.utc
@@ -43,8 +49,8 @@ def get_connection():
     """
     Open a SQLite database connection.
 
-    Automatically commits successful operations
-    and rolls back failed operations.
+    Successful operations are committed.
+    Failed operations are rolled back.
     """
 
     connection = sqlite3.connect(
@@ -55,26 +61,45 @@ def get_connection():
     connection.row_factory = sqlite3.Row
 
     try:
-        connection.execute("PRAGMA busy_timeout = 30000")
+
+        connection.execute(
+            "PRAGMA busy_timeout = 30000"
+        )
+
+        connection.execute(
+            "PRAGMA foreign_keys = ON"
+        )
 
         yield connection
 
         connection.commit()
 
     except Exception:
+
         connection.rollback()
         raise
 
     finally:
+
         connection.close()
 
 
 # =========================================================
-# HELPER: CHECK EXISTING TABLE COLUMNS
+# DATABASE SCHEMA HELPERS
 # =========================================================
 
 def get_table_columns(connection, table_name):
     """Return the column names of an existing table."""
+
+    allowed_tables = {
+        "devices",
+        "device_reports",
+        "connection_history",
+        "security_events"
+    }
+
+    if table_name not in allowed_tables:
+        raise ValueError("Invalid table name")
 
     rows = connection.execute(
         f"PRAGMA table_info({table_name})"
@@ -92,7 +117,28 @@ def add_column_if_missing(
     column_name,
     column_definition
 ):
-    """Safely add a column if it does not exist."""
+    """Safely add a missing database column."""
+
+    allowed_columns = {
+        "connection_history": {
+            "process_path",
+            "device_id",
+            "report_id"
+        },
+        "security_events": {
+            "process_path",
+            "device_id"
+        },
+        "device_reports": {
+            "submission_id"
+        }
+    }
+
+    if column_name not in allowed_columns.get(
+        table_name,
+        set()
+    ):
+        raise ValueError("Invalid migration column")
 
     columns = get_table_columns(
         connection,
@@ -110,21 +156,21 @@ def add_column_if_missing(
 
 
 # =========================================================
-# DATABASE INITIALIZATION AND MIGRATIONS
+# DATABASE INITIALIZATION
 # =========================================================
 
 def initialize_database():
     """
-    Create NetWatch tables and perform safe migrations.
+    Initialize the NetWatch database.
 
-    Existing records are preserved.
-    Older records receive NULL device_id values.
+    Uses CREATE TABLE IF NOT EXISTS and additive
+    migrations to preserve existing records.
     """
 
     with get_connection() as connection:
 
         # -------------------------------------------------
-        # 1. DEVICES TABLE
+        # DEVICES
         # -------------------------------------------------
 
         connection.execute(
@@ -138,7 +184,13 @@ def initialize_database():
                 device_token_hash TEXT NOT NULL UNIQUE,
 
                 status TEXT NOT NULL DEFAULT 'ACTIVE'
-                    CHECK(status IN ('ACTIVE', 'REVOKED', 'INACTIVE')),
+                    CHECK(
+                        status IN (
+                            'ACTIVE',
+                            'REVOKED',
+                            'INACTIVE'
+                        )
+                    ),
 
                 registered_at TEXT NOT NULL,
 
@@ -149,7 +201,41 @@ def initialize_database():
         )
 
         # -------------------------------------------------
-        # 2. CONNECTION HISTORY TABLE
+        # DEVICE REPORTS
+        # -------------------------------------------------
+
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS device_reports (
+
+                report_id TEXT PRIMARY KEY,
+
+                device_id TEXT NOT NULL,
+
+                timestamp TEXT NOT NULL,
+
+                received_connections INTEGER NOT NULL DEFAULT 0,
+
+                stored_connections INTEGER NOT NULL DEFAULT 0,
+
+                submission_id TEXT,
+
+                FOREIGN KEY (device_id)
+                    REFERENCES devices(device_id)
+
+            )
+            """
+        )
+
+        add_column_if_missing(
+            connection,
+            "device_reports",
+            "submission_id",
+            "TEXT"
+        )
+
+        # -------------------------------------------------
+        # CONNECTION HISTORY
         # -------------------------------------------------
 
         connection.execute(
@@ -184,13 +270,13 @@ def initialize_database():
 
                 protocol TEXT,
 
-                device_id TEXT
+                device_id TEXT,
+
+                report_id TEXT
 
             )
             """
         )
-
-        # Safe migrations for existing connection records.
 
         add_column_if_missing(
             connection,
@@ -206,8 +292,15 @@ def initialize_database():
             "TEXT"
         )
 
+        add_column_if_missing(
+            connection,
+            "connection_history",
+            "report_id",
+            "TEXT"
+        )
+
         # -------------------------------------------------
-        # 3. SECURITY EVENTS TABLE
+        # SECURITY EVENTS
         # -------------------------------------------------
 
         connection.execute(
@@ -244,8 +337,6 @@ def initialize_database():
             """
         )
 
-        # Safe migrations for existing security events.
-
         add_column_if_missing(
             connection,
             "security_events",
@@ -261,7 +352,7 @@ def initialize_database():
         )
 
         # -------------------------------------------------
-        # 4. DATABASE INDEXES
+        # INDEXES
         # -------------------------------------------------
 
         connection.execute(
@@ -309,6 +400,97 @@ def initialize_database():
             """
         )
 
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS
+            idx_device_reports_device_timestamp
+
+            ON device_reports(device_id, timestamp)
+            """
+        )
+
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS
+            idx_connection_report_id
+
+            ON connection_history(report_id)
+            """
+        )
+
+        # -------------------------------------------------
+        # IDEMPOTENCY INDEX
+        # -------------------------------------------------
+
+        connection.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS
+            idx_device_reports_submission
+
+            ON device_reports(
+                device_id,
+                submission_id
+            )
+
+            WHERE submission_id IS NOT NULL
+            """
+        )
+
+
+# =========================================================
+# DEVICE VALIDATION
+# =========================================================
+
+def validate_device_name(device_name):
+
+    if not isinstance(device_name, str):
+        raise ValueError("Invalid device name")
+
+    device_name = device_name.strip()
+
+    if (
+        not device_name
+        or len(device_name) > MAX_DEVICE_NAME_LENGTH
+    ):
+        raise ValueError("Invalid device name")
+
+    return device_name
+
+
+def validate_device_id(device_id):
+
+    if not isinstance(device_id, str):
+        return False
+
+    try:
+
+        parsed = uuid.UUID(device_id)
+
+        return str(parsed) == device_id.lower()
+
+    except (ValueError, AttributeError, TypeError):
+
+        return False
+
+
+def validate_submission_id(submission_id):
+    """
+    Validate a client-generated UUID submission ID.
+    """
+
+    if not isinstance(submission_id, str):
+        return False
+
+    try:
+
+        parsed = uuid.UUID(submission_id)
+
+        return str(parsed) == submission_id.lower()
+
+    except (ValueError, AttributeError, TypeError):
+
+        return False
+
 
 # =========================================================
 # DEVICE REGISTRATION
@@ -318,24 +500,17 @@ def register_device(device_name):
     """
     Register a new monitoring device.
 
-    A random device ID and high-entropy token
-    are generated.
-
     Only the SHA-256 token hash is stored.
-
-    The plaintext token is returned ONCE and must
-    be securely delivered to the intended agent.
+    The plaintext token is returned once.
     """
 
-    if not isinstance(device_name, str):
-        raise ValueError("Invalid device name")
+    device_name = validate_device_name(
+        device_name
+    )
 
-    device_name = device_name.strip()
-
-    if not device_name or len(device_name) > 100:
-        raise ValueError("Invalid device name")
-
-    device_id = str(uuid.uuid4())
+    device_id = str(
+        uuid.uuid4()
+    )
 
     device_token = secrets.token_urlsafe(32)
 
@@ -372,9 +547,6 @@ def register_device(device_name):
             )
         )
 
-    # Plaintext token is returned once.
-    # Never store it in the database.
-
     return {
         "device_id": device_id,
         "device_name": device_name,
@@ -390,16 +562,18 @@ def register_device(device_name):
 
 def authenticate_device(device_token):
     """
-    Authenticate a device using its secret token.
+    Authenticate an agent using its device token.
 
-    Returns safe device information when valid.
-    Returns None when invalid or revoked.
+    Inactive and revoked devices are rejected.
     """
 
     if not isinstance(device_token, str):
         return None
 
-    if not device_token:
+    if (
+        not device_token
+        or len(device_token) > MAX_DEVICE_TOKEN_LENGTH
+    ):
         return None
 
     token_hash = hashlib.sha256(
@@ -434,11 +608,13 @@ def authenticate_device(device_token):
 
 
 # =========================================================
-# DEVICE MANAGEMENT
+# DEVICE RETRIEVAL
 # =========================================================
 
 def get_device(device_id):
-    """Retrieve one device without exposing its token hash."""
+
+    if not validate_device_id(device_id):
+        return None
 
     with get_connection() as connection:
 
@@ -467,7 +643,6 @@ def get_device(device_id):
 
 
 def get_all_devices():
-    """Retrieve all registered devices safely."""
 
     with get_connection() as connection:
 
@@ -492,8 +667,14 @@ def get_all_devices():
     ]
 
 
+# =========================================================
+# DEVICE ACTIVITY
+# =========================================================
+
 def update_device_last_seen(device_id):
-    """Update the last communication time of an active device."""
+
+    if not validate_device_id(device_id):
+        return False
 
     with get_connection() as connection:
 
@@ -504,6 +685,7 @@ def update_device_last_seen(device_id):
             SET last_seen = ?
 
             WHERE device_id = ?
+
             AND status = 'ACTIVE'
             """,
             (
@@ -515,15 +697,11 @@ def update_device_last_seen(device_id):
         return cursor.rowcount > 0
 
 
-def update_device_status(device_id, status):
-    """
-    Change a device's status.
+# =========================================================
+# DEVICE STATUS
+# =========================================================
 
-    Allowed values:
-        ACTIVE
-        INACTIVE
-        REVOKED
-    """
+def update_device_status(device_id, status):
 
     allowed_statuses = {
         "ACTIVE",
@@ -531,7 +709,13 @@ def update_device_status(device_id, status):
         "REVOKED"
     }
 
-    if status not in allowed_statuses:
+    if not validate_device_id(device_id):
+        return False
+
+    if (
+        not isinstance(status, str)
+        or status not in allowed_statuses
+    ):
         raise ValueError("Invalid device status")
 
     with get_connection() as connection:
@@ -554,23 +738,35 @@ def update_device_status(device_id, status):
 
 
 # =========================================================
-# CONNECTION HISTORY INSERTION
+# CONNECTION INSERTION
 # =========================================================
 
 def insert_connection(record):
     """
-    Insert one network connection observation.
-
-    device_id is optional for backward compatibility.
-
-    New agent submissions should supply a registered,
-    authenticated device_id.
+    Insert a legacy or individual connection observation.
     """
+
+    if not isinstance(record, dict):
+        raise ValueError("Invalid connection record")
 
     if not record.get("timestamp"):
         raise ValueError("Timestamp is required")
 
     device_id = record.get("device_id")
+
+    if (
+        device_id is not None
+        and not validate_device_id(device_id)
+    ):
+        raise ValueError("Invalid device ID")
+
+    risk_reasons = record.get(
+        "risk_reasons",
+        []
+    )
+
+    if not isinstance(risk_reasons, list):
+        raise ValueError("Invalid risk reasons")
 
     with get_connection() as connection:
 
@@ -579,18 +775,23 @@ def insert_connection(record):
             device = connection.execute(
                 """
                 SELECT status
+
                 FROM devices
+
                 WHERE device_id = ?
+
+                LIMIT 1
                 """,
                 (device_id,)
             ).fetchone()
 
-            if device is None or device["status"] != "ACTIVE":
-                raise ValueError("Invalid or inactive device")
-
-        risk_reasons = json.dumps(
-            record.get("risk_reasons", [])
-        )
+            if (
+                device is None
+                or device["status"] != "ACTIVE"
+            ):
+                raise ValueError(
+                    "Invalid or inactive device"
+                )
 
         connection.execute(
             """
@@ -609,11 +810,12 @@ def insert_connection(record):
                 risk_reasons,
                 traffic_type,
                 protocol,
-                device_id
+                device_id,
+                report_id
 
             )
 
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 record.get("timestamp"),
@@ -626,38 +828,653 @@ def insert_connection(record):
                 record.get("process_name"),
                 record.get("process_path"),
                 record.get("risk_score", 0),
-                risk_reasons,
+                json.dumps(risk_reasons),
                 record.get("traffic_type"),
                 record.get("protocol"),
-                device_id
+                device_id,
+                record.get("report_id")
             )
         )
 
 
 # =========================================================
-# CONNECTION HISTORY RETRIEVAL
+# REPORT LOOKUP BY SUBMISSION ID
 # =========================================================
 
-def get_all_connections(device_id=None):
+def get_report_by_submission_id(
+    device_id,
+    submission_id
+):
     """
-    Retrieve connection history.
+    Retrieve a report using its device-scoped submission ID.
+    """
 
-    No device_id:
-        Return all records (for trusted central
-        administration and legacy callers).
+    if not validate_device_id(device_id):
+        return None
 
-    With device_id:
-        Return only records belonging to that device.
+    if not validate_submission_id(submission_id):
+        return None
+
+    with get_connection() as connection:
+
+        row = connection.execute(
+            """
+            SELECT
+                report_id,
+                device_id,
+                timestamp,
+                received_connections,
+                stored_connections,
+                submission_id
+
+            FROM device_reports
+
+            WHERE device_id = ?
+
+            AND submission_id = ?
+
+            LIMIT 1
+            """,
+            (
+                device_id,
+                submission_id
+            )
+        ).fetchone()
+
+    if row is None:
+        return None
+
+    return dict(row)
+
+
+# =========================================================
+# ATOMIC DEVICE REPORT STORAGE
+# =========================================================
+
+def record_device_report(
+    device_id,
+    connections,
+    submission_id=None,
+    security_events=None
+):
+    """
+    Atomically store:
+
+        1. Device report.
+        2. Connection observations.
+        3. Security events.
+
+    Supports idempotent submissions.
+
+    A repeated submission from the same device using
+    the same submission ID returns the existing report.
+
+    Different devices may use the same submission ID.
+
+    All database writes are committed together or
+    rolled back together.
+    """
+
+    if not validate_device_id(device_id):
+        raise ValueError("Invalid device ID")
+
+    if not isinstance(connections, list):
+        raise ValueError("Connections must be a list")
+
+    if (
+        submission_id is not None
+        and not validate_submission_id(submission_id)
+    ):
+        raise ValueError("Invalid submission ID")
+
+    if security_events is None:
+        security_events = []
+
+    if not isinstance(security_events, list):
+        raise ValueError("Security events must be a list")
+
+    received_connections = len(connections)
+
+    # -----------------------------------------------------
+    # VALIDATE CONNECTIONS BEFORE WRITING
+    # -----------------------------------------------------
+
+    for record in connections:
+
+        if not isinstance(record, dict):
+            raise ValueError("Invalid connection record")
+
+        if not record.get("timestamp"):
+            raise ValueError("Timestamp is required")
+
+        risk_reasons = record.get(
+            "risk_reasons",
+            []
+        )
+
+        if not isinstance(risk_reasons, list):
+            raise ValueError("Invalid risk reasons")
+
+    # -----------------------------------------------------
+    # VALIDATE SECURITY EVENTS BEFORE WRITING
+    # -----------------------------------------------------
+
+    for event in security_events:
+
+        if not isinstance(event, dict):
+            raise ValueError("Invalid security event")
+
+        if not event.get("timestamp"):
+            raise ValueError(
+                "Security event timestamp is required"
+            )
+
+        risk_score = event.get(
+            "risk_score",
+            0
+        )
+
+        if (
+            not isinstance(risk_score, (int, float))
+            or isinstance(risk_score, bool)
+            or risk_score < 0
+            or risk_score > 100
+        ):
+            raise ValueError(
+                "Invalid security event risk score"
+            )
+
+        if not isinstance(event.get("event_type"), str):
+            raise ValueError("Invalid security event type")
+
+        if not isinstance(event.get("severity"), str):
+            raise ValueError("Invalid security event severity")
+
+        event_status = event.get(
+            "status",
+            "NEW"
+        )
+
+        if event_status not in {
+            "NEW",
+            "ACKNOWLEDGED",
+            "RESOLVED"
+        }:
+            raise ValueError("Invalid security event status")
+
+    localhost_addresses = {
+        "127.0.0.1",
+        "::1",
+        "localhost"
+    }
+
+    stored_connections = 0
+    stored_security_events = 0
+
+    # -----------------------------------------------------
+    # SINGLE ATOMIC TRANSACTION
+    # -----------------------------------------------------
+
+    with get_connection() as connection:
+
+        connection.execute(
+            "BEGIN IMMEDIATE"
+        )
+
+        # -------------------------------------------------
+        # 1. VERIFY DEVICE
+        # -------------------------------------------------
+
+        device = connection.execute(
+            """
+            SELECT status
+
+            FROM devices
+
+            WHERE device_id = ?
+
+            LIMIT 1
+            """,
+            (device_id,)
+        ).fetchone()
+
+        if (
+            device is None
+            or device["status"] != "ACTIVE"
+        ):
+            raise ValueError(
+                "Invalid or inactive device"
+            )
+
+        # -------------------------------------------------
+        # 2. CHECK IDEMPOTENCY
+        # -------------------------------------------------
+
+        if submission_id is not None:
+
+            existing_report = connection.execute(
+                """
+                SELECT
+                    report_id,
+                    device_id,
+                    timestamp,
+                    received_connections,
+                    stored_connections,
+                    submission_id
+
+                FROM device_reports
+
+                WHERE device_id = ?
+
+                AND submission_id = ?
+
+                LIMIT 1
+                """,
+                (
+                    device_id,
+                    submission_id
+                )
+            ).fetchone()
+
+            if existing_report is not None:
+
+                result = dict(existing_report)
+
+                result["duplicate"] = True
+
+                result["stored_security_events"] = 0
+
+                return result
+
+        # -------------------------------------------------
+        # 3. CREATE REPORT
+        # -------------------------------------------------
+
+        report_id = str(
+            uuid.uuid4()
+        )
+
+        timestamp = current_timestamp()
+
+        connection.execute(
+            """
+            INSERT INTO device_reports (
+
+                report_id,
+                device_id,
+                timestamp,
+                received_connections,
+                stored_connections,
+                submission_id
+
+            )
+
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                report_id,
+                device_id,
+                timestamp,
+                received_connections,
+                0,
+                submission_id
+            )
+        )
+
+        # -------------------------------------------------
+        # 4. STORE CONNECTIONS
+        # -------------------------------------------------
+
+        for record in connections:
+
+            remote_ip = record.get(
+                "remote_ip"
+            )
+
+            if remote_ip in localhost_addresses:
+                continue
+
+            connection.execute(
+                """
+                INSERT INTO connection_history (
+
+                    timestamp,
+                    local_ip,
+                    local_port,
+                    remote_ip,
+                    remote_port,
+                    status,
+                    pid,
+                    process_name,
+                    process_path,
+                    risk_score,
+                    risk_reasons,
+                    traffic_type,
+                    protocol,
+                    device_id,
+                    report_id
+
+                )
+
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.get("timestamp"),
+                    record.get("local_ip"),
+                    record.get("local_port"),
+                    record.get("remote_ip"),
+                    record.get("remote_port"),
+                    record.get("status"),
+                    record.get("pid"),
+                    record.get("process_name"),
+                    record.get("process_path"),
+                    record.get("risk_score", 0),
+                    json.dumps(
+                        record.get("risk_reasons", [])
+                    ),
+                    record.get("traffic_type"),
+                    record.get("protocol"),
+                    device_id,
+                    report_id
+                )
+            )
+
+            stored_connections += 1
+
+        # -------------------------------------------------
+        # 5. UPDATE REPORT COUNTS
+        # -------------------------------------------------
+
+        connection.execute(
+            """
+            UPDATE device_reports
+
+            SET stored_connections = ?
+
+            WHERE report_id = ?
+            """,
+            (
+                stored_connections,
+                report_id
+            )
+        )
+
+        # -------------------------------------------------
+        # 6. STORE SECURITY EVENTS
+        # -------------------------------------------------
+
+        for event in security_events:
+
+            connection.execute(
+                """
+                INSERT INTO security_events (
+
+                    timestamp,
+                    event_type,
+                    severity,
+                    risk_score,
+                    remote_ip,
+                    remote_port,
+                    process_name,
+                    process_path,
+                    pid,
+                    description,
+                    status,
+                    device_id
+
+                )
+
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event["timestamp"],
+                    event["event_type"],
+                    event["severity"],
+                    event.get("risk_score", 0),
+                    event.get("remote_ip"),
+                    event.get("remote_port"),
+                    event.get("process_name"),
+                    event.get("process_path"),
+                    event.get("pid"),
+                    event.get("description"),
+                    event.get("status", "NEW"),
+                    device_id
+                )
+            )
+
+            stored_security_events += 1
+
+    # -----------------------------------------------------
+    # 7. RETURN RESULT
+    # -----------------------------------------------------
+
+    return {
+        "report_id": report_id,
+        "device_id": device_id,
+        "timestamp": timestamp,
+        "received_connections": received_connections,
+        "stored_connections": stored_connections,
+        "stored_security_events": stored_security_events,
+        "submission_id": submission_id,
+        "duplicate": False
+    }
+
+
+# =========================================================
+# LATEST DEVICE REPORT
+# =========================================================
+
+def get_latest_device_report(device_id):
+    """
+    Retrieve the latest report for one device.
+
+    Uses rowid ordering to handle reports created
+    within the same second.
+    """
+
+    if not validate_device_id(device_id):
+        return None
+
+    with get_connection() as connection:
+
+        row = connection.execute(
+            """
+            SELECT
+                report_id,
+                device_id,
+                timestamp,
+                received_connections,
+                stored_connections,
+                submission_id
+
+            FROM device_reports
+
+            WHERE device_id = ?
+
+            ORDER BY rowid DESC
+
+            LIMIT 1
+            """,
+            (device_id,)
+        ).fetchone()
+
+    if row is None:
+        return None
+
+    return dict(row)
+
+
+# =========================================================
+# LATEST REPORTS FOR ALL DEVICES
+# =========================================================
+
+def get_latest_device_reports():
+    """
+    Retrieve the latest report for every device
+    that has submitted at least one report.
     """
 
     with get_connection() as connection:
 
-        if device_id is None:
+        rows = connection.execute(
+            """
+            SELECT
+                report_id,
+                device_id,
+                timestamp,
+                received_connections,
+                stored_connections,
+                submission_id
+
+            FROM device_reports AS reports
+
+            WHERE rowid = (
+
+                SELECT rowid
+
+                FROM device_reports AS latest
+
+                WHERE latest.device_id = reports.device_id
+
+                ORDER BY rowid DESC
+
+                LIMIT 1
+
+            )
+
+            ORDER BY rowid DESC
+            """
+        ).fetchall()
+
+    return [
+        dict(row)
+        for row in rows
+    ]
+
+
+# =========================================================
+# CONNECTIONS FOR A REPORT
+# =========================================================
+
+def get_connections_for_report(report_id):
+    """
+    Retrieve only connections belonging to one report.
+    """
+
+    if not isinstance(report_id, str) or not report_id:
+        return []
+
+    with get_connection() as connection:
+
+        rows = connection.execute(
+            """
+            SELECT *
+
+            FROM connection_history
+
+            WHERE report_id = ?
+
+            ORDER BY id ASC
+            """,
+            (report_id,)
+        ).fetchall()
+
+    connections = []
+
+    for row in rows:
+
+        record = dict(row)
+
+        try:
+
+            record["risk_reasons"] = json.loads(
+                record.get("risk_reasons") or "[]"
+            )
+
+        except (
+            json.JSONDecodeError,
+            TypeError
+        ):
+
+            record["risk_reasons"] = []
+
+        connections.append(record)
+
+    return connections
+
+
+# =========================================================
+# LATEST DEVICE SNAPSHOT
+# =========================================================
+
+def get_latest_device_snapshot(device_id):
+    """
+    Retrieve the latest report and its connections.
+    """
+
+    report = get_latest_device_report(
+        device_id
+    )
+
+    if report is None:
+        return None
+
+    connections = get_connections_for_report(
+        report["report_id"]
+    )
+
+    return {
+        **report,
+        "connections": connections
+    }
+
+
+# =========================================================
+# ALL CONNECTION HISTORY
+# =========================================================
+
+def get_all_connections(device_id=None, remote_devices_only=False):
+    """
+    Retrieve connection history.
+
+    device_id provided:
+        Returns records belonging only to that device.
+
+    remote_devices_only=True with no device_id:
+        Returns records belonging to registered devices only.
+        Excludes local-server records where device_id is NULL.
+
+    Default behaviour:
+        Preserves the original behaviour and returns all records.
+    """
+
+    if (
+        device_id is not None
+        and not validate_device_id(device_id)
+    ):
+        return []
+
+    with get_connection() as connection:
+
+        if device_id is not None:
 
             rows = connection.execute(
                 """
                 SELECT *
                 FROM connection_history
+                WHERE device_id = ?
+                ORDER BY id ASC
+                """,
+                (device_id,)
+            ).fetchall()
+
+        elif remote_devices_only:
+
+            rows = connection.execute(
+                """
+                SELECT *
+                FROM connection_history
+                WHERE device_id IS NOT NULL
                 ORDER BY id ASC
                 """
             ).fetchall()
@@ -668,12 +1485,8 @@ def get_all_connections(device_id=None):
                 """
                 SELECT *
                 FROM connection_history
-
-                WHERE device_id = ?
-
                 ORDER BY id ASC
-                """,
-                (device_id,)
+                """
             ).fetchall()
 
     connections = []
@@ -698,18 +1511,26 @@ def get_all_connections(device_id=None):
     return connections
 
 
-# =========================================================
-# SECURITY EVENT INSERTION
-# =========================================================
-
 def insert_security_event(event):
     """
-    Insert one security event.
+    Insert an individual security event.
 
-    device_id is optional for backward compatibility.
+    Preserves the existing server-local event workflow.
     """
 
+    if not isinstance(event, dict):
+        raise ValueError("Invalid security event")
+
+    if not event.get("timestamp"):
+        raise ValueError("Timestamp is required")
+
     device_id = event.get("device_id")
+
+    if (
+        device_id is not None
+        and not validate_device_id(device_id)
+    ):
+        raise ValueError("Invalid device ID")
 
     with get_connection() as connection:
 
@@ -718,14 +1539,23 @@ def insert_security_event(event):
             device = connection.execute(
                 """
                 SELECT status
+
                 FROM devices
+
                 WHERE device_id = ?
+
+                LIMIT 1
                 """,
                 (device_id,)
             ).fetchone()
 
-            if device is None or device["status"] != "ACTIVE":
-                raise ValueError("Invalid or inactive device")
+            if (
+                device is None
+                or device["status"] != "ACTIVE"
+            ):
+                raise ValueError(
+                    "Invalid or inactive device"
+                )
 
         connection.execute(
             """
@@ -769,25 +1599,48 @@ def insert_security_event(event):
 # SECURITY EVENT RETRIEVAL
 # =========================================================
 
-def get_all_security_events(device_id=None):
+def get_all_security_events(device_id=None, remote_devices_only=False):
     """
     Retrieve security events.
 
-    With device_id:
-        Return only events belonging to that device.
+    device_id provided:
+        Returns events belonging only to that device.
 
-    Without device_id:
-        Return all events for trusted admin use.
+    remote_devices_only=True with no device_id:
+        Returns events belonging to registered devices only.
+        Excludes local-server events where device_id is NULL.
+
+    Default behaviour:
+        Preserves the original behaviour and returns all events.
     """
+
+    if (
+        device_id is not None
+        and not validate_device_id(device_id)
+    ):
+        return []
 
     with get_connection() as connection:
 
-        if device_id is None:
+        if device_id is not None:
 
             rows = connection.execute(
                 """
                 SELECT *
                 FROM security_events
+                WHERE device_id = ?
+                ORDER BY id ASC
+                """,
+                (device_id,)
+            ).fetchall()
+
+        elif remote_devices_only:
+
+            rows = connection.execute(
+                """
+                SELECT *
+                FROM security_events
+                WHERE device_id IS NOT NULL
                 ORDER BY id ASC
                 """
             ).fetchall()
@@ -798,12 +1651,8 @@ def get_all_security_events(device_id=None):
                 """
                 SELECT *
                 FROM security_events
-
-                WHERE device_id = ?
-
                 ORDER BY id ASC
-                """,
-                (device_id,)
+                """
             ).fetchall()
 
     return [
@@ -811,10 +1660,6 @@ def get_all_security_events(device_id=None):
         for row in rows
     ]
 
-
-# =========================================================
-# SECURITY EVENT STATUS UPDATE
-# =========================================================
 
 def update_security_event_status(
     event_id,
@@ -828,9 +1673,6 @@ def update_security_event_status(
         NEW
         ACKNOWLEDGED
         RESOLVED
-
-    Optional device_id restricts the update
-    to one device's records.
     """
 
     allowed_statuses = {
@@ -839,10 +1681,26 @@ def update_security_event_status(
         "RESOLVED"
     }
 
-    if status not in allowed_statuses:
+    if (
+        not isinstance(event_id, int)
+        or isinstance(event_id, bool)
+        or event_id <= 0
+    ):
+        return False
+
+    if (
+        not isinstance(status, str)
+        or status not in allowed_statuses
+    ):
         raise ValueError(
             "Invalid security event status"
         )
+
+    if (
+        device_id is not None
+        and not validate_device_id(device_id)
+    ):
+        return False
 
     with get_connection() as connection:
 
@@ -871,6 +1729,7 @@ def update_security_event_status(
                 SET status = ?
 
                 WHERE id = ?
+
                 AND device_id = ?
                 """,
                 (
@@ -891,11 +1750,20 @@ def get_security_event(
     event_id,
     device_id=None
 ):
-    """
-    Retrieve one security event.
+    """Retrieve an individual security event."""
 
-    Optional device_id restricts the lookup.
-    """
+    if (
+        not isinstance(event_id, int)
+        or isinstance(event_id, bool)
+        or event_id <= 0
+    ):
+        return None
+
+    if (
+        device_id is not None
+        and not validate_device_id(device_id)
+    ):
+        return None
 
     with get_connection() as connection:
 
@@ -904,6 +1772,7 @@ def get_security_event(
             row = connection.execute(
                 """
                 SELECT *
+
                 FROM security_events
 
                 WHERE id = ?
@@ -918,9 +1787,11 @@ def get_security_event(
             row = connection.execute(
                 """
                 SELECT *
+
                 FROM security_events
 
                 WHERE id = ?
+
                 AND device_id = ?
 
                 LIMIT 1
